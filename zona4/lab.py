@@ -614,7 +614,18 @@ def informe(c, cfg, univ):
     edad = ("Recién arrancado" if dias < 1 else f"Día {dias:.0f}")
     L = ["💰 <b>Tu plata de medición</b>",
          f"{edad} · {now().strftime('%d/%m')}, {hora}", "",
-         "<i>Es plata de mentiras. No has puesto ni un peso de verdad.</i>", "",
+         "<i>Es plata de mentiras. No has puesto ni un peso de verdad.</i>", ""]
+    # El informe se arma ANTES de registrar esta corrida, así que `last_run` es
+    # la corrida anterior. Si pasaron más de 3 h, el laboratorio estuvo caído y
+    # la medición tiene un hueco: hay que decirlo, no esconderlo.
+    ult = meta_get(c, "last_run")
+    if ult:
+        h = (now() - datetime.fromisoformat(ult)).total_seconds() / 3600
+        if h > 3:
+            L += [f"⚠️ <b>Ojo:</b> estuve {h:.0f} horas sin medir "
+                  f"(debería ser cada hora). La cuenta de abajo tiene un hueco "
+                  f"de ese tamaño.", ""]
+    L += [
          f"Puse a trabajar: <b>{plata(puesto)}</b>",
          f"Hoy valdría: <b>{plata(vale)}</b>",
          veredicto, "",
