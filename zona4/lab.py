@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+"""
+Zona 4 — laboratorio de funding en papel. Responde UNA pregunta:
+
+    ¿se puede ganar dinero cobrando el funding de Binance, y con cuánto capital?
+
+Mide tres estrategias a la vez sobre el mismo mercado y el mismo instante, para
+que la diferencia entre ellas sea atribuible a la regla y no a la suerte:
+
+  A_HOLD  — entra en los mejores por APR realizado y NO cierra nunca.
+            Mide el techo: cuánto paga el funding si solo pagas comisión una vez.
+  B_ROTA  — igual, pero rota cuando el APR del que tiene se cae.
+            Mide si rotar paga sus propias comisiones.
+  C_CTRL  — BTC+ETH con la regla de zona3 (cierra con 2 fundings negativos).
+            Es el control: lo que ya veníamos midiendo.
+
+Contabilidad honesta, las tres cosas que zona3 no medía:
+  1. Las DOS comisiones (apertura y cierre), no solo la de cierre.
+  2. La base perp-spot, que es del tamaño del PnL de un ciclo entero.
+  3. El spread: compra spot al ASK y vende perp al BID; al cerrar, al revés.
+     Así el costo de cruzar el libro queda dentro del resultado y no fuera.
+
+Nada de órdenes reales. No hay claves de API en este proceso: solo endpoints
+públicos. Es imposible que opere por accidente.
+"""
+import json, os, sqlite3, sys, time, urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+BASE    = Path(os.environ.get("ZONA4_DIR", Path(__file__).parent))
+DB      = BASE / "lab.db"
+ENVF    = BASE / ".env"
+CFGF    = BASE / "config.json"
+
+DEFAULT_CFG = {
+    "NOCIONAL_POR_POS": 500.0,   # nocional por pata, en USDT
+    "POS_POR_BRAZO":    3,       # cuántos símbolos a la vez por brazo
+    "FEE_SPOT":         0.001,   # taker spot Binance sin VIP ni BNB
+    "FEE_PERP":         0.0005,  # taker perp USDT-M
+    "MIN_VOL_SPOT":     5e6,     # liquidez mínima del spot, 24 h
+    "MAX_SPREAD_BPS":   10.0,    # spread máximo del spot para ser elegible
+    "ENTRY_APR":        8.0,     # APR realizado 30 d mínimo para A_HOLD y B_ROTA
+    "ROTA_EXIT_APR":    6.0,     # B_ROTA cierra por debajo de esto
+    "CTRL_SYMS":        ["BTCUSDT", "ETHUSDT"],
+    "CTRL_ENTRY_APR":   5.0,
+    "CTRL_EXIT_APR":    2.0,
+    "CTRL_NEG_STREAK":  2,
+    # 12:00 y 00:00 UTC = 07:00 y 19:00 hora Bogotá
+    "REPORTE_HORAS_UTC": [0, 12],
+}
+
+BRAZOS = ("A_HOLD", "B_ROTA", "C_CTRL")
+
+# Antes de esto, proyectar al mes es ruido: la posición acaba de pagar
+# la comisión de entrada y todavía no ha cobrado un solo funding.
+DIAS_MIN_PROYECCION = 3.0
+
+# ── Utilidades ─────────────────────────────────────────────────────────────
+
+def cfg_load():
+    c = dict(DEFAULT_CFG)
+    if CFGF.exists():
+        try: c.update(json.loads(CFGF.read_text()))
+        except Exception: pass
+    return c
+
+def env_load():
+    e = {}
+    if ENVF.exists():
+        for ln in ENVF.read_text().splitlines():
+            ln = ln.strip()
+            if ln and not ln.startswith("#") and "=" in ln:
+                k, _, v = ln.partition("="); e[k.strip()] = v.strip()
+    return e
+
+def now():    return datetime.now(timezone.utc)
+def iso():    return now().isoformat(timespec="seconds")
+def ms_now(): return int(now().timestamp() * 1000)
+
+def get(url, tries=3):
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.loads(r.read())
+        except Exception:
+            if i == tries - 1: raise
+            time.sleep(2 + i * 3)
+
+def tg(env, text):
+    tok, chat = env.get("TELEGRAM_BOT_TOKEN"), env.get("TELEGRAM_CHAT_ID")
+    if not tok or not chat:
+        return
+    try:
+        body = json.dumps({"chat_id": chat, "text": text,
+                           "parse_mode": "HTML"}).encode()
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{tok}/sendMessage", data=body,
+            headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=20).read()
+    except Exception as e:
+        print(f"  Telegram error: {e}")
+
+# ── Base de datos ──────────────────────────────────────────────────────────
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS scan (
+  ts TEXT, sym TEXT, apr_30d REAL, apr_inst REAL, rate REAL, int_h REAL,
+  vol_spot REAL, vol_perp REAL, spr_spot_bps REAL, spr_perp_bps REAL,
+  base_bps REAL, n_periodos INT, pct_neg REAL, elegible INT,
+  PRIMARY KEY (ts, sym));
+
+CREATE TABLE IF NOT EXISTS pos (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  brazo TEXT, sym TEXT, estado TEXT,
+  abierto_ts TEXT, qty REAL, noc_in REAL,
+  spot_in REAL, perp_in REAL, base_in_bps REAL, com_in REAL,
+  apr_in REAL, fee_total REAL,
+  cerrado_ts TEXT, noc_out REAL, spot_out REAL, perp_out REAL,
+  base_out_bps REAL, com_out REAL,
+  funding REAL DEFAULT 0, pnl_base REAL, pnl_real REAL,
+  neg_streak INT DEFAULT 0, last_ft_ms INT DEFAULT 0, motivo TEXT);
+
+CREATE TABLE IF NOT EXISTS fund (
+  pos_id INT, ft_ms INT, rate REAL, mark REAL, income REAL,
+  PRIMARY KEY (pos_id, ft_ms));
+
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+
+CREATE INDEX IF NOT EXISTS ix_pos_abierta ON pos(brazo, estado);
+"""
+
+def db_open():
+    c = sqlite3.connect(DB, timeout=30)
+    c.row_factory = sqlite3.Row
+    c.executescript(SCHEMA)
+    return c
+
+def meta_get(c, k, d=None):
+    r = c.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
+    return r["v"] if r else d
+
+def meta_set(c, k, v):
+    c.execute("INSERT INTO meta(k,v) VALUES(?,?) "
+              "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
+
+# ── Escaneo del universo ───────────────────────────────────────────────────
+
+def escanear(cfg):
+    """
+    Devuelve {sym: dict} del universo arbitrable: perp USDT + par spot + liquidez.
+    `apr_30d` es el APR REALIZADO de los últimos 30 días, no el instantáneo:
+    el instantáneo casi siempre marca el piso de Binance (0,01%/8 h = 10,95 %)
+    y no dice nada sobre si ese nivel aguanta.
+    """
+    finfo_perp = get("https://fapi.binance.com/fapi/v1/exchangeInfo")
+    perps = {s["symbol"]: s for s in finfo_perp["symbols"]
+             if s["contractType"] == "PERPETUAL" and s["quoteAsset"] == "USDT"
+             and s["status"] == "TRADING"}
+    spot_syms = {s["symbol"] for s in get("https://api.binance.com/api/v3/exchangeInfo")["symbols"]
+                 if s["status"] == "TRADING"}
+    s24 = {t["symbol"]: float(t["quoteVolume"])
+           for t in get("https://api.binance.com/api/v3/ticker/24hr")}
+    f24 = {t["symbol"]: float(t["quoteVolume"])
+           for t in get("https://fapi.binance.com/fapi/v1/ticker/24hr")}
+    sbook = {b["symbol"]: b for b in get("https://api.binance.com/api/v3/ticker/bookTicker")}
+    fbook = {b["symbol"]: b for b in get("https://fapi.binance.com/fapi/v1/ticker/bookTicker")}
+    prem  = {p["symbol"]: p for p in get("https://fapi.binance.com/fapi/v1/premiumIndex")}
+    fint  = {f["symbol"]: f for f in get("https://fapi.binance.com/fapi/v1/fundingInfo")}
+
+    # Paso de lote, para no repetir el bug de qty=0 de zona3
+    steps = {}
+    for sym, s in perps.items():
+        for fl in s["filters"]:
+            if fl["filterType"] == "LOT_SIZE":
+                steps[sym] = float(fl["stepSize"]); break
+
+    base_univ = [s for s in perps
+                 if s in spot_syms and s24.get(s, 0) >= cfg["MIN_VOL_SPOT"]]
+    out = {}
+    for sym in base_univ:
+        sb, fb = sbook.get(sym), fbook.get(sym)
+        if not sb or not fb: continue
+        s_bid, s_ask = float(sb["bidPrice"]), float(sb["askPrice"])
+        f_bid, f_ask = float(fb["bidPrice"]), float(fb["askPrice"])
+        if min(s_bid, s_ask, f_bid, f_ask) <= 0: continue
+        s_mid, f_mid = (s_bid + s_ask) / 2, (f_bid + f_ask) / 2
+        int_h = float(fint.get(sym, {}).get("fundingIntervalHours", 8))
+        rate  = float(prem.get(sym, {}).get("lastFundingRate", 0) or 0)
+        out[sym] = {
+            "sym": sym, "step": steps.get(sym, 0.001),
+            "s_bid": s_bid, "s_ask": s_ask, "f_bid": f_bid, "f_ask": f_ask,
+            "spr_spot_bps": (s_ask - s_bid) / s_mid * 10000,
+            "spr_perp_bps": (f_ask - f_bid) / f_mid * 10000,
+            "base_bps": (f_mid - s_mid) / s_mid * 10000,
+            "vol_spot": s24.get(sym, 0), "vol_perp": f24.get(sym, 0),
+            "int_h": int_h, "rate": rate,
+            "apr_inst": rate * (24 / int_h) * 365 * 100,
+        }
+
+    # APR realizado 30 d: una llamada por símbolo, solo para los que pasan el
+    # filtro de liquidez y spread. Es la parte caro del escaneo.
+    for sym, d in list(out.items()):
+        if d["spr_spot_bps"] > cfg["MAX_SPREAD_BPS"] * 3:
+            out.pop(sym); continue
+    desde = ms_now() - 30 * 86400 * 1000
+    for sym, d in list(out.items()):
+        try:
+            recs = get(f"https://fapi.binance.com/fapi/v1/fundingRate"
+                       f"?symbol={sym}&startTime={desde}&endTime={ms_now()}&limit=1000")
+        except Exception:
+            out.pop(sym); continue
+        rates = [float(r["fundingRate"]) for r in recs]
+        if len(rates) < 20:
+            out.pop(sym); continue
+        d["n_periodos"] = len(rates)
+        d["pct_neg"]    = sum(1 for r in rates if r < 0) / len(rates) * 100
+        d["apr_30d"]    = sum(rates) * 365 / 30 * 100
+        d["elegible"]   = int(d["spr_spot_bps"] <= cfg["MAX_SPREAD_BPS"]
+                              and d["vol_spot"] >= cfg["MIN_VOL_SPOT"])
+    return out
+
+def guardar_scan(c, ts, univ):
+    c.executemany(
+        "INSERT OR REPLACE INTO scan VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [(ts, d["sym"], d.get("apr_30d"), d["apr_inst"], d["rate"], d["int_h"],
+          d["vol_spot"], d["vol_perp"], d["spr_spot_bps"], d["spr_perp_bps"],
+          d["base_bps"], d.get("n_periodos"), d.get("pct_neg"), d.get("elegible", 0))
+         for d in univ.values()])
+
+# ── Posiciones ─────────────────────────────────────────────────────────────
+
+def redondear(qty, step):
+    import math
+    dec = max(0, len(f"{step:.10f}".rstrip('0').split('.')[-1]))
+    return round(math.floor(qty / step) * step, dec)
+
+def abrir(c, cfg, brazo, d):
+    """
+    Compra spot al ASK y vende perp al BID: el spread se paga de verdad.
+    Devuelve el id, o None si el nocional no alcanza un lote.
+    """
+    qty = redondear(cfg["NOCIONAL_POR_POS"] / d["s_ask"], d["step"])
+    if qty <= 0:
+        return None
+    noc  = qty * d["s_ask"]
+    fee  = cfg["FEE_SPOT"] + cfg["FEE_PERP"]
+    com  = noc * fee
+    base = (d["f_bid"] - d["s_ask"]) / d["s_ask"] * 10000
+    cur = c.execute(
+        "INSERT INTO pos (brazo,sym,estado,abierto_ts,qty,noc_in,spot_in,perp_in,"
+        "base_in_bps,com_in,apr_in,fee_total,last_ft_ms) "
+        "VALUES (?,?,'ABIERTA',?,?,?,?,?,?,?,?,?,?)",
+        (brazo, d["sym"], iso(), qty, noc, d["s_ask"], d["f_bid"], base, com,
+         d.get("apr_30d"), fee, ms_now()))
+    print(f"  [{brazo}] ABRE {d['sym']}: qty={qty} noc=${noc:.2f} "
+          f"APR30d={d.get('apr_30d', 0):.2f}% base={base:+.2f}bps com=${com:.4f}")
+    return cur.lastrowid
+
+def cerrar(c, cfg, p, d, motivo):
+    """Vende spot al BID y recompra perp al ASK. Cierra la cuenta completa."""
+    qty  = p["qty"]
+    noc  = qty * d["s_bid"]
+    com  = noc * p["fee_total"]
+    base_out = (d["f_ask"] - d["s_bid"]) / d["s_bid"] * 10000
+    # PnL de la posición delta-neutral = base de entrada - base de salida
+    pnl_base = qty * ((p["perp_in"] - p["spot_in"]) - (d["f_ask"] - d["s_bid"]))
+    pnl_real = p["funding"] + pnl_base - p["com_in"] - com
+    c.execute("UPDATE pos SET estado='CERRADA', cerrado_ts=?, noc_out=?, spot_out=?,"
+              " perp_out=?, base_out_bps=?, com_out=?, pnl_base=?, pnl_real=?, motivo=?"
+              " WHERE id=?",
+              (iso(), noc, d["s_bid"], d["f_ask"], base_out, com, pnl_base,
+               pnl_real, motivo, p["id"]))
+    dias = (now() - datetime.fromisoformat(p["abierto_ts"])).total_seconds() / 86400
+    print(f"  [{p['brazo']}] CIERRA {p['sym']} tras {dias:.1f}d ({motivo}): "
+          f"funding=${p['funding']:+.4f} base=${pnl_base:+.4f} "
+          f"com=${p['com_in']+com:.4f} -> PnL=${pnl_real:+.4f} "
+          f"({pnl_real/noc*10000:+.1f}bps)")
+    return pnl_real
+
+def cobrar_funding(c, p, d):
+    """
+    Acredita los períodos nuevos desde last_ft_ms. El ingreso usa el markPrice
+    del período, no el precio de ahora.
+    """
+    try:
+        recs = get(f"https://fapi.binance.com/fapi/v1/fundingRate"
+                   f"?symbol={p['sym']}&startTime={p['last_ft_ms']+1}"
+                   f"&endTime={ms_now()}&limit=200")
+    except Exception as e:
+        print(f"  funding fetch {p['sym']}: {e}")
+        return 0, 0.0
+    n = 0; tot = 0.0
+    streak = p["neg_streak"]; last = p["last_ft_ms"]
+    for r in recs:
+        ft = int(r["fundingTime"])
+        if ft <= p["last_ft_ms"]:
+            continue
+        rate = float(r["fundingRate"])
+        mark = float(r.get("markPrice", 0) or 0) or d["s_bid"]
+        # short perp: cobra cuando el rate es positivo, paga cuando es negativo
+        income = p["qty"] * mark * rate
+        streak = streak + 1 if rate < 0 else 0
+        c.execute("INSERT OR IGNORE INTO fund VALUES (?,?,?,?,?)",
+                  (p["id"], ft, rate, mark, income))
+        n += 1; tot += income; last = max(last, ft)
+    if n:
+        c.execute("UPDATE pos SET funding=funding+?, neg_streak=?, last_ft_ms=? WHERE id=?",
+                  (tot, streak, last, p["id"]))
+        print(f"  [{p['brazo']}] {p['sym']}: {n} funding(s) {tot:+.5f} "
+              f"(acum {p['funding']+tot:+.5f}) streak_neg={streak}")
+    return n, tot
+
+def abiertas(c, brazo):
+    return c.execute("SELECT * FROM pos WHERE brazo=? AND estado='ABIERTA'",
+                     (brazo,)).fetchall()
+
+def candidatos(cfg, univ, excluir):
+    els = [d for d in univ.values()
+           if d.get("elegible") and d.get("apr_30d", 0) >= cfg["ENTRY_APR"]
+           and d["sym"] not in excluir]
+    els.sort(key=lambda d: -d["apr_30d"])
+    return els
+
+# ── Un ciclo del laboratorio ───────────────────────────────────────────────
+
+def correr():
+    cfg, env = cfg_load(), env_load()
+    c  = db_open()
+    ts = iso()
+    print(f"[{ts}] Zona4 — laboratorio de funding (PAPEL)")
+
+    univ = escanear(cfg)
+    guardar_scan(c, ts, univ)
+    els = [d for d in univ.values() if d.get("elegible")]
+    print(f"  universo arbitrable: {len(univ)} | elegibles: {len(els)}")
+    if els:
+        top = sorted(els, key=lambda d: -d["apr_30d"])[:5]
+        print("  top5 APR_30d realizado: " +
+              ", ".join(f"{d['sym']} {d['apr_30d']:.1f}%" for d in top))
+
+    # 1. Cobrar funding de todo lo abierto
+    for brazo in BRAZOS:
+        for p in abiertas(c, brazo):
+            d = univ.get(p["sym"])
+            if d: cobrar_funding(c, p, d)
+    c.commit()
+
+    # 2. Reglas de cierre, por brazo
+    for p in abiertas(c, "B_ROTA"):
+        d = univ.get(p["sym"])
+        if not d: continue
+        if d.get("apr_30d", 0) < cfg["ROTA_EXIT_APR"]:
+            cerrar(c, cfg, c.execute("SELECT * FROM pos WHERE id=?", (p["id"],)).fetchone(),
+                   d, f"APR_30d {d['apr_30d']:.2f}% < {cfg['ROTA_EXIT_APR']}%")
+    for p in abiertas(c, "C_CTRL"):
+        d = univ.get(p["sym"])
+        if not d: continue
+        f = c.execute("SELECT * FROM pos WHERE id=?", (p["id"],)).fetchone()
+        motivo = None
+        if d.get("apr_30d", 0) < cfg["CTRL_EXIT_APR"]:
+            motivo = f"APR_30d {d['apr_30d']:.2f}% < {cfg['CTRL_EXIT_APR']}%"
+        elif f["neg_streak"] >= cfg["CTRL_NEG_STREAK"]:
+            motivo = f"{cfg['CTRL_NEG_STREAK']} fundings negativos seguidos"
+        if motivo:
+            cerrar(c, cfg, f, d, motivo)
+    # A_HOLD no cierra nunca: ese es justamente lo que mide.
+    c.commit()
+
+    # 3. Aperturas
+    for brazo in ("A_HOLD", "B_ROTA"):
+        ab = abiertas(c, brazo)
+        libres = cfg["POS_POR_BRAZO"] - len(ab)
+        if libres <= 0: continue
+        # A_HOLD no vuelve a entrar en un símbolo que ya tuvo: mide el hold puro
+        ya = {r["sym"] for r in c.execute(
+            "SELECT DISTINCT sym FROM pos WHERE brazo=?", (brazo,))} \
+            if brazo == "A_HOLD" else {r["sym"] for r in ab}
+        for d in candidatos(cfg, univ, ya)[:libres]:
+            abrir(c, cfg, brazo, d)
+    ctrl_ab = {r["sym"] for r in abiertas(c, "C_CTRL")}
+    for sym in cfg["CTRL_SYMS"]:
+        d = univ.get(sym)
+        if not d or sym in ctrl_ab: continue
+        if d.get("apr_30d", 0) >= cfg["CTRL_ENTRY_APR"]:
+            abrir(c, cfg, "C_CTRL", d)
+    c.commit()
+
+    # 4. Informe: dos veces al día (07:00 y 19:00 Bogotá). Diego no hace nada;
+    #    el laboratorio abre, cierra y reporta solo.
+    slot = f"{now().strftime('%Y-%m-%d')}-{now().hour}"
+    if now().hour in cfg["REPORTE_HORAS_UTC"] and meta_get(c, "last_report") != slot:
+        tg(env, informe(c, cfg, univ))
+        meta_set(c, "last_report", slot); c.commit()
+        print(f"  informe enviado ({slot})")
+
+    meta_set(c, "last_run", ts); c.commit()
+    print(f"[{iso()}] OK")
+
+# ── Informe ────────────────────────────────────────────────────────────────
+
+def marcador(c, cfg, univ):
+    """Por brazo: PnL cerrado, PnL abierto a precio de ahora, y el total."""
+    out = {}
+    for brazo in BRAZOS:
+        cerr = c.execute("SELECT COALESCE(SUM(pnl_real),0) s, COUNT(*) n "
+                         "FROM pos WHERE brazo=? AND estado='CERRADA'",
+                         (brazo,)).fetchone()
+        # Desglose acumulado de lo cerrado
+        dc = c.execute("SELECT COALESCE(SUM(funding),0) f, COALESCE(SUM(pnl_base),0) b,"
+                       " COALESCE(SUM(com_in+com_out),0) k"
+                       " FROM pos WHERE brazo=? AND estado='CERRADA'", (brazo,)).fetchone()
+        funding = dc["f"]; base = dc["b"]; comis = dc["k"]
+        abierto = 0.0; n_ab = 0; noc_ab = 0.0
+        for p in abiertas(c, brazo):
+            n_ab += 1; noc_ab += p["noc_in"]
+            funding += p["funding"]; comis += p["com_in"]
+            d = univ.get(p["sym"])
+            if not d:
+                abierto += p["funding"] - p["com_in"]   # sin precio: lo conservador
+                continue
+            com_out  = p["qty"] * d["s_bid"] * p["fee_total"]
+            pnl_base = p["qty"] * ((p["perp_in"] - p["spot_in"]) - (d["f_ask"] - d["s_bid"]))
+            comis += com_out; base += pnl_base
+            abierto += p["funding"] + pnl_base - p["com_in"] - com_out
+        out[brazo] = {"cerrado": cerr["s"], "n_cerr": cerr["n"],
+                      "abierto": abierto, "n_ab": n_ab, "noc_ab": noc_ab,
+                      "funding": funding, "base": base, "comis": comis,
+                      "total": cerr["s"] + abierto}
+    return out
+
+NOMBRES = {
+    "A_HOLD": "A · comprar y no soltar",
+    "B_ROTA": "B · rotar al mejor",
+    "C_CTRL": "C · la regla vieja (control)",
+}
+
+def informe(c, cfg, univ):
+    """
+    Un mensaje que se entiende sin saber nada del código: si esto hubiera sido
+    plata de verdad, ¿cuánto llevaría cada estrategia y qué capital haría falta
+    para los $30 al mes?
+    """
+    m    = marcador(c, cfg, univ)
+    ini  = meta_get(c, "inicio") or iso()
+    dias = max(0.04, (now() - datetime.fromisoformat(ini)).total_seconds() / 86400)
+    mejor = max(BRAZOS, key=lambda b: m[b]["total"])
+
+    L = ["🔬 <b>Zona4 — ¿se puede ganar con el funding?</b>",
+         f"Día {dias:.1f} de medición · <b>papel, ni un peso real</b>",
+         f"Cada posición simula ${cfg['NOCIONAL_POR_POS']:.0f} de nocional.", ""]
+
+    for b in BRAZOS:
+        d   = m[b]
+        inv = d["noc_ab"] or cfg["NOCIONAL_POR_POS"] * cfg["POS_POR_BRAZO"]
+        mes = d["total"] / dias * 30
+        L.append(f"<b>{NOMBRES[b]}</b>")
+        L.append(f"  posiciones: {d['n_ab']} abierta(s), {d['n_cerr']} cerrada(s)"
+                 f" · ${d['noc_ab']:,.0f} de nocional")
+        L.append(f"  funding cobrado: ${d['funding']:+.3f}")
+        L.append(f"  base perp-spot: ${d['base']:+.3f}")
+        L.append(f"  comisiones: ${d['comis']:-.3f}")
+        L.append(f"  <b>si cerrara todo hoy: ${d['total']:+.3f}</b>")
+        # El primer día siempre sale negativo: ya pagó la entrada y aún no ha
+        # cobrado funding. Extrapolar eso daría un número sin sentido.
+        if dias < DIAS_MIN_PROYECCION:
+            falta = DIAS_MIN_PROYECCION - dias
+            L.append(f"  <i>aún pagando la entrada; proyecto en {falta:.1f} día(s)</i>")
+        elif abs(d["total"]) > 1e-9 and inv:
+            apr = d["total"] / inv * 365 / dias * 100
+            L.append(f"  ritmo: ${mes:+.2f}/mes · APR neto {apr:+.2f}%")
+            if apr > 0:
+                cap = 360 / (apr / 100)
+                L.append(f"  👉 para $30/mes: ${cap:,.0f} de nocional "
+                         f"= <b>${cap*2:,.0f} de capital</b>")
+            else:
+                L.append("  👉 en negativo: a este ritmo no hay capital que sirva")
+        else:
+            L.append("  (sin resultado todavía)")
+        L.append("")
+
+    if dias >= DIAS_MIN_PROYECCION:
+        L.append(f"🏆 Va ganando: <b>{NOMBRES[mejor]}</b> "
+                 f"(${m[mejor]['total']:+.3f})")
+        L.append("")
+
+    els = [x for x in univ.values() if x.get("elegible")]
+    if els:
+        top = sorted(els, key=lambda x: -x["apr_30d"])[:5]
+        L.append("<b>Mejor funding ahora (APR real 30 d):</b>")
+        for x in top:
+            L.append(f"  {x['sym']} · {x['apr_30d']:.1f}% · "
+                     f"negativos {x['pct_neg']:.0f}% · spread {x['spr_spot_bps']:.1f} bps")
+        L.append("")
+
+    L.append("<i>El resultado ya tiene dentro las dos comisiones, la base "
+             "perp-spot y el spread. No hay nada que hacer: el laboratorio "
+             "abre, cierra y mide solo.</i>")
+    L.append(iso())
+    return "\n".join(L)
+
+# ── Entrada ────────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    if "--informe" in sys.argv:
+        cfg = cfg_load(); c = db_open()
+        print(informe(c, cfg, escanear(cfg)).replace("<b>", "").replace("</b>", "")
+              .replace("<i>", "").replace("</i>", ""))
+        sys.exit(0)
+    c0 = db_open()
+    if not meta_get(c0, "inicio"):
+        meta_set(c0, "inicio", iso()); c0.commit()
+    c0.close()
+    correr()
