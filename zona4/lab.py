@@ -13,6 +13,13 @@ que la diferencia entre ellas sea atribuible a la regla y no a la suerte:
             Mide si rotar paga sus propias comisiones.
   C_CTRL  — BTC+ETH con la regla de zona3 (cierra con 2 fundings negativos).
             Es el control: lo que ya veníamos midiendo.
+  D_BASE  — BTC+ETH comprados y no soltados, sin umbral de entrada.
+            El banco de pruebas pasivo.
+
+Los cuatro juntos separan las dos cosas que estaban mezcladas:
+    A - D  =  qué aporta cambiar de universo (alts vs BTC/ETH), misma regla
+    C - D  =  qué cuesta cortar la posición en vez de aguantarla, mismo universo
+    A - B  =  qué aporta rotar
 
 Contabilidad honesta, las tres cosas que zona3 no medía:
   1. Las DOS comisiones (apertura y cierre), no solo la de cierre.
@@ -42,6 +49,7 @@ DEFAULT_CFG = {
     "ENTRY_APR":        8.0,     # APR realizado 30 d mínimo para A_HOLD y B_ROTA
     "ROTA_EXIT_APR":    6.0,     # B_ROTA cierra por debajo de esto
     "CTRL_SYMS":        ["BTCUSDT", "ETHUSDT"],
+    # D_BASE entra sin umbral: es el banco pasivo, siempre dentro del mercado.
     "CTRL_ENTRY_APR":   5.0,
     "CTRL_EXIT_APR":    2.0,
     "CTRL_NEG_STREAK":  2,
@@ -49,7 +57,7 @@ DEFAULT_CFG = {
     "REPORTE_HORAS_UTC": [0, 12],
 }
 
-BRAZOS = ("A_HOLD", "B_ROTA", "C_CTRL")
+BRAZOS = ("A_HOLD", "B_ROTA", "C_CTRL", "D_BASE")
 
 # Antes de esto, proyectar al mes es ruido: la posición acaba de pagar
 # la comisión de entrada y todavía no ha cobrado un solo funding.
@@ -384,6 +392,15 @@ def correr():
         if not d or sym in ctrl_ab: continue
         if d.get("apr_30d", 0) >= cfg["CTRL_ENTRY_APR"]:
             abrir(c, cfg, "C_CTRL", d)
+    # D_BASE entra una sola vez por símbolo y no vuelve a tocarse. Sin umbral:
+    # si C_CTRL se queda fuera del mercado por falta de señal, D sigue dentro y
+    # la comparación no se queda sin referencia.
+    d_ya = {r["sym"] for r in c.execute(
+        "SELECT DISTINCT sym FROM pos WHERE brazo='D_BASE'")}
+    for sym in cfg["CTRL_SYMS"]:
+        d = univ.get(sym)
+        if d and sym not in d_ya:
+            abrir(c, cfg, "D_BASE", d)
     c.commit()
 
     # 4. Informe: dos veces al día (07:00 y 19:00 Bogotá). Diego no hace nada;
@@ -430,9 +447,10 @@ def marcador(c, cfg, univ):
     return out
 
 NOMBRES = {
-    "A_HOLD": "A · comprar y no soltar",
-    "B_ROTA": "B · rotar al mejor",
-    "C_CTRL": "C · la regla vieja (control)",
+    "A_HOLD": "A · alts, comprar y no soltar",
+    "B_ROTA": "B · alts, rotar al mejor",
+    "C_CTRL": "C · BTC+ETH, la regla vieja",
+    "D_BASE": "D · BTC+ETH, no soltar (banco)",
 }
 
 def informe(c, cfg, univ):
@@ -482,6 +500,11 @@ def informe(c, cfg, univ):
     if dias >= DIAS_MIN_PROYECCION:
         L.append(f"🏆 Va ganando: <b>{NOMBRES[mejor]}</b> "
                  f"(${m[mejor]['total']:+.3f})")
+        L.append("<b>Qué explica la diferencia:</b>")
+        L.append(f"  cambiar a alts (A−D): ${m['A_HOLD']['total']-m['D_BASE']['total']:+.3f}")
+        L.append(f"  cortar en vez de aguantar (C−D): "
+                 f"${m['C_CTRL']['total']-m['D_BASE']['total']:+.3f}")
+        L.append(f"  rotar (B−A): ${m['B_ROTA']['total']-m['A_HOLD']['total']:+.3f}")
         L.append("")
 
     els = [x for x in univ.values() if x.get("elegible")]
