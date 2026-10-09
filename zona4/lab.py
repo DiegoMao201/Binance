@@ -41,12 +41,21 @@ CFGF    = BASE / "config.json"
 
 DEFAULT_CFG = {
     "NOCIONAL_POR_POS": 500.0,   # nocional por pata, en USDT
-    "POS_POR_BRAZO":    3,       # cuántos símbolos a la vez por brazo
+    # 8 y no 3: con 8 posiciones la conclusión no depende de 3 símbolos, y como
+    # cada posición queda guardada con su APR de entrada, después se puede
+    # reconstruir qué habría dado el top 3. Al revés no se puede. Es papel: medir
+    # más no cuesta nada.
+    "POS_POR_BRAZO":    8,
     "FEE_SPOT":         0.001,   # taker spot Binance sin VIP ni BNB
     "FEE_PERP":         0.0005,  # taker perp USDT-M
     "MIN_VOL_SPOT":     5e6,     # liquidez mínima del spot, 24 h
     "MAX_SPREAD_BPS":   10.0,    # spread máximo del spot para ser elegible
     "ENTRY_APR":        8.0,     # APR realizado 30 d mínimo para A_HOLD y B_ROTA
+    # Ordenar solo por APR mete memecoins ilíquidos y deja fuera símbolos con
+    # el mismo APR y 10x el volumen. Este filtro descarta a los que cortan mucho.
+    "MAX_PCT_NEG":      12.0,
+    # Corridas seguidas sin ver un símbolo antes de darlo por deslistado.
+    "FALTAS_PARA_CIERRE": 6,
     "ROTA_EXIT_APR":    6.0,     # B_ROTA cierra por debajo de esto
     "CTRL_SYMS":        ["BTCUSDT", "ETHUSDT"],
     # D_BASE entra sin umbral: es el banco pasivo, siempre dentro del mercado.
@@ -134,6 +143,9 @@ CREATE TABLE IF NOT EXISTS fund (
   PRIMARY KEY (pos_id, ft_ms));
 
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+
+-- Corridas seguidas en las que no se vio el símbolo de una posición abierta.
+CREATE TABLE IF NOT EXISTS faltas (pos_id INT PRIMARY KEY, n INT);
 
 CREATE INDEX IF NOT EXISTS ix_pos_abierta ON pos(brazo, estado);
 """
@@ -326,6 +338,7 @@ def abiertas(c, brazo):
 def candidatos(cfg, univ, excluir):
     els = [d for d in univ.values()
            if d.get("elegible") and d.get("apr_30d", 0) >= cfg["ENTRY_APR"]
+           and d.get("pct_neg", 100) <= cfg["MAX_PCT_NEG"]
            and d["sym"] not in excluir]
     els.sort(key=lambda d: -d["apr_30d"])
     return els
@@ -347,11 +360,45 @@ def correr():
         print("  top5 APR_30d realizado: " +
               ", ".join(f"{d['sym']} {d['apr_30d']:.1f}%" for d in top))
 
-    # 1. Cobrar funding de todo lo abierto
+    # 1. Cobrar funding, y vigilar los símbolos que dejaron de aparecer
     for brazo in BRAZOS:
         for p in abiertas(c, brazo):
             d = univ.get(p["sym"])
-            if d: cobrar_funding(c, p, d)
+            if d:
+                cobrar_funding(c, p, d)
+                c.execute("DELETE FROM faltas WHERE pos_id=?", (p["id"],))
+                continue
+            # No está en el universo: deslistado, sin par spot, o se quedó sin
+            # liquidez. Dejarlo colgado falsearía el resultado hacia arriba,
+            # porque la posición seguiría contando sin poder cerrarse nunca.
+            r = c.execute("SELECT n FROM faltas WHERE pos_id=?", (p["id"],)).fetchone()
+            n = (r["n"] if r else 0) + 1
+            c.execute("INSERT INTO faltas(pos_id,n) VALUES(?,?) "
+                      "ON CONFLICT(pos_id) DO UPDATE SET n=excluded.n", (p["id"], n))
+            print(f"  [{p['brazo']}] {p['sym']} no aparece en el universo "
+                  f"({n}/{cfg['FALTAS_PARA_CIERRE']})")
+            if n >= cfg["FALTAS_PARA_CIERRE"]:
+                ult = c.execute(
+                    "SELECT * FROM scan WHERE sym=? ORDER BY ts DESC LIMIT 1",
+                    (p["sym"],)).fetchone()
+                if ult is None:
+                    continue
+                # Último precio conocido, castigado con el spread que haría falta
+                # para salir de un mercado que ya se secó.
+                px = p["spot_in"] * (1 + ult["base_bps"] / 10000)
+                castigo = max(ult["spr_spot_bps"] or 0, 50.0) / 10000
+                fake = {"s_bid": px * (1 - castigo), "f_ask": px * (1 + castigo)}
+                cerrar(c, cfg, p, fake,
+                       f"sin mercado {n} corridas — salida castigada "
+                       f"{castigo*10000:.0f} bps")
+                c.execute("DELETE FROM faltas WHERE pos_id=?", (p["id"],))
+                tg(env, f"⚠️ <b>Una moneda se quedó sin compradores</b>\n\n"
+                        f"{p['sym']} dejó de existir en Binance o se secó. "
+                        f"La saqué al último precio que vi, suponiendo que "
+                        f"salir costaría caro (de eso se trata medir: para "
+                        f"saber qué pasa cuando algo se daña).\n\n"
+                        f"Esto es justo el riesgo de buscar las monedas que más "
+                        f"pagan. Queda anotado.\n{iso()}")
     c.commit()
 
     # 2. Reglas de cierre, por brazo
@@ -446,80 +493,113 @@ def marcador(c, cfg, univ):
                       "total": cerr["s"] + abierto}
     return out
 
+# Nombres en español de a pie. Nadie tiene que saber qué es un brazo.
 NOMBRES = {
-    "A_HOLD": "A · alts, comprar y no soltar",
-    "B_ROTA": "B · alts, rotar al mejor",
-    "C_CTRL": "C · BTC+ETH, la regla vieja",
-    "D_BASE": "D · BTC+ETH, no soltar (banco)",
+    "A_HOLD": "Monedas que pagan más, sin vender nunca",
+    "B_ROTA": "Monedas que pagan más, cambiando a la mejor",
+    "C_CTRL": "Bitcoin y Ethereum, con la regla vieja",
+    "D_BASE": "Bitcoin y Ethereum, sin vender nunca",
 }
+
+FECHA_VEREDICTO = "8 de noviembre"
+
+def plata(x):
+    """$1.234,56 al estilo colombiano."""
+    e = f"{abs(x):,.2f}".replace(",", "@").replace(".", ",").replace("@", ".")
+    return ("-$" if x < 0 else "$") + e
 
 def informe(c, cfg, univ):
     """
-    Un mensaje que se entiende sin saber nada del código: si esto hubiera sido
-    plata de verdad, ¿cuánto llevaría cada estrategia y qué capital haría falta
-    para los $30 al mes?
+    Un mensaje que cualquiera entiende: cuánto se puso, cuánto vale ahora, si
+    ganó o perdió, y por qué. Sin bps, sin APR, sin jerga.
     """
-    m    = marcador(c, cfg, univ)
-    ini  = meta_get(c, "inicio") or iso()
-    dias = max(0.04, (now() - datetime.fromisoformat(ini)).total_seconds() / 86400)
-    mejor = max(BRAZOS, key=lambda b: m[b]["total"])
+    m     = marcador(c, cfg, univ)
+    ini   = meta_get(c, "inicio") or iso()
+    dias  = max(0.04, (now() - datetime.fromisoformat(ini)).total_seconds() / 86400)
+    hora  = "7:00 de la mañana" if now().hour < 6 else "7:00 de la noche"
+    otra  = "esta noche a las 7" if now().hour < 6 else "mañana a las 7 de la mañana"
 
-    L = ["🔬 <b>Zona4 — ¿se puede ganar con el funding?</b>",
-         f"Día {dias:.1f} de medición · <b>papel, ni un peso real</b>",
-         f"Cada posición simula ${cfg['NOCIONAL_POR_POS']:.0f} de nocional.", ""]
+    puesto  = sum(m[b]["noc_ab"] for b in BRAZOS)
+    cerrado = sum(m[b]["cerrado"] for b in BRAZOS)
+    result  = sum(m[b]["total"]   for b in BRAZOS)
+    intereses = sum(m[b]["funding"] for b in BRAZOS)
+    comision  = sum(m[b]["comis"]   for b in BRAZOS)
+    base      = sum(m[b]["base"]    for b in BRAZOS)
+    vale    = puesto + result
 
-    for b in BRAZOS:
-        d   = m[b]
-        inv = d["noc_ab"] or cfg["NOCIONAL_POR_POS"] * cfg["POS_POR_BRAZO"]
-        mes = d["total"] / dias * 30
-        L.append(f"<b>{NOMBRES[b]}</b>")
-        L.append(f"  posiciones: {d['n_ab']} abierta(s), {d['n_cerr']} cerrada(s)"
-                 f" · ${d['noc_ab']:,.0f} de nocional")
-        L.append(f"  funding cobrado: ${d['funding']:+.3f}")
-        L.append(f"  base perp-spot: ${d['base']:+.3f}")
-        L.append(f"  comisiones: ${d['comis']:-.3f}")
-        L.append(f"  <b>si cerrara todo hoy: ${d['total']:+.3f}</b>")
-        # El primer día siempre sale negativo: ya pagó la entrada y aún no ha
-        # cobrado funding. Extrapolar eso daría un número sin sentido.
-        if dias < DIAS_MIN_PROYECCION:
-            falta = DIAS_MIN_PROYECCION - dias
-            L.append(f"  <i>aún pagando la entrada; proyecto en {falta:.1f} día(s)</i>")
-        elif abs(d["total"]) > 1e-9 and inv:
-            apr = d["total"] / inv * 365 / dias * 100
-            L.append(f"  ritmo: ${mes:+.2f}/mes · APR neto {apr:+.2f}%")
-            if apr > 0:
-                cap = 360 / (apr / 100)
-                L.append(f"  👉 para $30/mes: ${cap:,.0f} de nocional "
-                         f"= <b>${cap*2:,.0f} de capital</b>")
-            else:
-                L.append("  👉 en negativo: a este ritmo no hay capital que sirva")
+    if result > 0.005:   veredicto = f"✅ <b>GANÓ {plata(result)}</b>"
+    elif result < -0.005: veredicto = f"🔻 <b>PERDIÓ {plata(abs(result))}</b>"
+    else:                 veredicto = "➖ <b>Va empatado</b>"
+
+    edad = ("Recién arrancado" if dias < 1 else f"Día {dias:.0f}")
+    L = ["💰 <b>Tu plata de medición</b>",
+         f"{edad} · {now().strftime('%d/%m')}, {hora}", "",
+         "<i>Es plata de mentiras. No has puesto ni un peso de verdad.</i>", "",
+         f"Puse a trabajar: <b>{plata(puesto)}</b>",
+         f"Hoy valdría: <b>{plata(vale)}</b>",
+         veredicto, "",
+         "<b>¿Por qué?</b>",
+         f"  Me pagaron de intereses: {plata(intereses)}",
+         f"  Pagué de comisiones: -{plata(comision)}"]
+    if abs(base) >= 0.005:
+        L.append(f"  Diferencia de precios: {plata(base)}")
+    L.append("")
+
+    if dias < DIAS_MIN_PROYECCION:
+        L += ["Arranca en rojo y es normal: las comisiones se pagan de una sola "
+              "vez al entrar, y los intereses van llegando cada 8 horas. "
+              "Hay que esperar a que los intereses alcancen a las comisiones.", ""]
+
+    # Las cuatro formas, de la que mejor va a la que peor
+    def entro(b):
+        return m[b]["n_ab"] > 0 or m[b]["n_cerr"] > 0
+    # Ordenar por dólares absolutos sería injusto: el que puso menos plata pagó
+    # menos comisión y parecería el mejor. Se ordena por rendimiento sobre lo
+    # puesto, y se muestran los dólares, que es lo que se entiende.
+    def rendim(b):
+        noc = m[b]["noc_ab"] or m[b]["cerrado"] or 1
+        return m[b]["total"] / abs(noc)
+    orden = sorted((b for b in BRAZOS if entro(b)), key=lambda b: -rendim(b))
+    fuera = [b for b in BRAZOS if not entro(b)]
+    L.append("<b>Probé 4 formas a la vez. Así van:</b>")
+    for i, b in enumerate(orden):
+        d = m[b]
+        medalla = "🥇 " if i == 0 else "  "
+        L.append(f"{medalla}{NOMBRES[b]}: <b>{plata(d['total'])}</b>"
+                 f"  <i>(puso {plata(d['noc_ab'])})</i>")
+    for b in fuera:
+        L.append(f"  {NOMBRES[b]}: no entró, no vio buen negocio")
+    L.append("")
+
+    # La pregunta que importa
+    L.append(f"<b>¿Se puede ganar $30 al mes?</b>")
+    if not orden:
+        L.append("Nada puesto todavía: ninguna de las 4 formas vio un buen "
+                 f"negocio. Te aviso cuando entre.")
+        L.append("")
+        L.append(f"<i>Te escribo {otra}. No tienes que hacer nada.</i>")
+        return "\n".join(L)
+    dm = m[orden[0]]
+    inv   = dm["noc_ab"] or cfg["NOCIONAL_POR_POS"] * cfg["POS_POR_BRAZO"]
+    if dias < DIAS_MIN_PROYECCION:
+        L.append(f"Todavía no se sabe, llevo muy poco. "
+                 f"Te doy la respuesta el {FECHA_VEREDICTO}.")
+    else:
+        anual = dm["total"] / inv * 365 / dias * 100
+        if anual > 0.5:
+            cap = 360 / (anual / 100)
+            L.append(f"Al ritmo de ahora, lo mejor rinde "
+                     f"<b>{anual:.1f}% al año</b>.")
+            L.append(f"Para sacar $30 al mes tendrías que poner "
+                     f"<b>{plata(cap*2)}</b> de tu bolsillo.")
+            L.append(f"<i>({plata(cap)} en monedas y {plata(cap)} de garantía: "
+                     f"esto necesita plata en los dos lados.)</i>")
         else:
-            L.append("  (sin resultado todavía)")
-        L.append("")
-
-    if dias >= DIAS_MIN_PROYECCION:
-        L.append(f"🏆 Va ganando: <b>{NOMBRES[mejor]}</b> "
-                 f"(${m[mejor]['total']:+.3f})")
-        L.append("<b>Qué explica la diferencia:</b>")
-        L.append(f"  cambiar a alts (A−D): ${m['A_HOLD']['total']-m['D_BASE']['total']:+.3f}")
-        L.append(f"  cortar en vez de aguantar (C−D): "
-                 f"${m['C_CTRL']['total']-m['D_BASE']['total']:+.3f}")
-        L.append(f"  rotar (B−A): ${m['B_ROTA']['total']-m['A_HOLD']['total']:+.3f}")
-        L.append("")
-
-    els = [x for x in univ.values() if x.get("elegible")]
-    if els:
-        top = sorted(els, key=lambda x: -x["apr_30d"])[:5]
-        L.append("<b>Mejor funding ahora (APR real 30 d):</b>")
-        for x in top:
-            L.append(f"  {x['sym']} · {x['apr_30d']:.1f}% · "
-                     f"negativos {x['pct_neg']:.0f}% · spread {x['spr_spot_bps']:.1f} bps")
-        L.append("")
-
-    L.append("<i>El resultado ya tiene dentro las dos comisiones, la base "
-             "perp-spot y el spread. No hay nada que hacer: el laboratorio "
-             "abre, cierra y mide solo.</i>")
-    L.append(iso())
+            L.append(f"Al ritmo de ahora <b>va perdiendo</b> "
+                     f"({anual:.1f}% al año). Así no hay plata que sirva.")
+        L.append(f"Respuesta en firme: el {FECHA_VEREDICTO}.")
+    L.append("")
+    L.append(f"<i>Te escribo {otra}. No tienes que hacer nada.</i>")
     return "\n".join(L)
 
 # ── Entrada ────────────────────────────────────────────────────────────────
