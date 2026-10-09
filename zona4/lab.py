@@ -15,6 +15,12 @@ que la diferencia entre ellas sea atribuible a la regla y no a la suerte:
             Es el control: lo que ya veníamos midiendo.
   D_BASE  — BTC+ETH comprados y no soltados, sin umbral de entrada.
             El banco de pruebas pasivo.
+  E_PLAZO — compra el spot y vende el futuro CON FECHA de vencimiento.
+            A diferencia de las otras, esta no apuesta a que el funding siga
+            siendo positivo: el futuro de marzo cotiza hoy con un premio sobre
+            el spot, y ese premio se vuelve cero el día de la entrega porque el
+            contrato se liquida contra el spot. El premio es el pago, y es
+            contractual. No hay funding que cobrar aquí.
 
 Los cuatro juntos separan las dos cosas que estaban mezcladas:
     A - D  =  qué aporta cambiar de universo (alts vs BTC/ETH), misma regla
@@ -59,6 +65,10 @@ DEFAULT_CFG = {
     "ROTA_EXIT_APR":    6.0,     # B_ROTA cierra por debajo de esto
     "CTRL_SYMS":        ["BTCUSDT", "ETHUSDT"],
     # D_BASE entra sin umbral: es el banco pasivo, siempre dentro del mercado.
+    # E_PLAZO: cuántos trimestrales tomar, y si prefiere el vencimiento lejano
+    # (más premio total, más tiempo inmovilizado) o el cercano.
+    "PLAZO_MAX_POS":    4,
+    "PLAZO_LEJANO":     True,
     "CTRL_ENTRY_APR":   5.0,
     "CTRL_EXIT_APR":    2.0,
     "CTRL_NEG_STREAK":  2,
@@ -66,7 +76,7 @@ DEFAULT_CFG = {
     "REPORTE_HORAS_UTC": [0, 12],
 }
 
-BRAZOS = ("A_HOLD", "B_ROTA", "C_CTRL", "D_BASE")
+BRAZOS = ("A_HOLD", "B_ROTA", "C_CTRL", "D_BASE", "E_PLAZO")
 
 # Antes de esto, proyectar al mes es ruido: la posición acaba de pagar
 # la comisión de entrada y todavía no ha cobrado un solo funding.
@@ -195,6 +205,41 @@ def escanear(cfg):
             if fl["filterType"] == "LOT_SIZE":
                 steps[sym] = float(fl["stepSize"]); break
 
+    # Futuros CON FECHA: no pagan funding, cotizan con premio sobre el spot, y
+    # ese premio converge a cero el día de la entrega. Se tratan como símbolos
+    # aparte, con su propio spot de referencia.
+    trimestrales = {}
+    for sy in finfo_perp["symbols"]:
+        if sy["contractType"] not in ("CURRENT_QUARTER", "NEXT_QUARTER"): continue
+        if sy["status"] != "TRADING": continue
+        spot_ref = sy["baseAsset"] + "USDT"
+        if spot_ref not in spot_syms: continue
+        fb, sb = fbook.get(sy["symbol"]), sbook.get(spot_ref)
+        if not fb or not sb: continue
+        f_bid, f_ask = float(fb["bidPrice"]), float(fb["askPrice"])
+        s_bid, s_ask = float(sb["bidPrice"]), float(sb["askPrice"])
+        if min(f_bid, f_ask, s_bid, s_ask) <= 0: continue
+        venc = datetime.fromtimestamp(sy["deliveryDate"] / 1000, tz=timezone.utc)
+        dias_v = (venc - now()).total_seconds() / 86400
+        if dias_v <= 7: continue           # muy cerca de la entrega: no vale entrar
+        step = 0.001
+        for fl in sy["filters"]:
+            if fl["filterType"] == "LOT_SIZE": step = float(fl["stepSize"]); break
+        s_mid, f_mid = (s_bid + s_ask) / 2, (f_bid + f_ask) / 2
+        premio = (f_mid - s_mid) / s_mid * 100
+        trimestrales[sy["symbol"]] = {
+            "sym": sy["symbol"], "spot_ref": spot_ref, "step": step,
+            "s_bid": s_bid, "s_ask": s_ask, "f_bid": f_bid, "f_ask": f_ask,
+            "spr_spot_bps": (s_ask - s_bid) / s_mid * 10000,
+            "spr_perp_bps": (f_ask - f_bid) / f_mid * 10000,
+            "base_bps": premio * 100, "vol_spot": s24.get(spot_ref, 0),
+            "vol_perp": f24.get(sy["symbol"], 0), "int_h": 0.0, "rate": 0.0,
+            "es_plazo": True, "dias_venc": dias_v, "premio_pct": premio,
+            # El premio anualizado es comparable con el APR del funding.
+            "apr_inst": premio * 365 / dias_v, "apr_30d": premio * 365 / dias_v,
+            "n_periodos": 0, "pct_neg": 0.0, "elegible": 1,
+        }
+
     base_univ = [s for s in perps
                  if s in spot_syms and s24.get(s, 0) >= cfg["MIN_VOL_SPOT"]]
     out = {}
@@ -238,6 +283,7 @@ def escanear(cfg):
         d["apr_30d"]    = sum(rates) * 365 / 30 * 100
         d["elegible"]   = int(d["spr_spot_bps"] <= cfg["MAX_SPREAD_BPS"]
                               and d["vol_spot"] >= cfg["MIN_VOL_SPOT"])
+    out.update(trimestrales)
     return out
 
 def guardar_scan(c, ts, univ):
@@ -337,7 +383,8 @@ def abiertas(c, brazo):
 
 def candidatos(cfg, univ, excluir):
     els = [d for d in univ.values()
-           if d.get("elegible") and d.get("apr_30d", 0) >= cfg["ENTRY_APR"]
+           if d.get("elegible") and not d.get("es_plazo")
+           and d.get("apr_30d", 0) >= cfg["ENTRY_APR"]
            and d.get("pct_neg", 100) <= cfg["MAX_PCT_NEG"]
            and d["sym"] not in excluir]
     els.sort(key=lambda d: -d["apr_30d"])
@@ -365,7 +412,8 @@ def correr():
         for p in abiertas(c, brazo):
             d = univ.get(p["sym"])
             if d:
-                cobrar_funding(c, p, d)
+                if not d.get("es_plazo"):
+                    cobrar_funding(c, p, d)
                 c.execute("DELETE FROM faltas WHERE pos_id=?", (p["id"],))
                 continue
             # No está en el universo: deslistado, sin par spot, o se quedó sin
@@ -377,6 +425,26 @@ def correr():
                       "ON CONFLICT(pos_id) DO UPDATE SET n=excluded.n", (p["id"], n))
             print(f"  [{p['brazo']}] {p['sym']} no aparece en el universo "
                   f"({n}/{cfg['FALTAS_PARA_CIERRE']})")
+            # Un futuro CON FECHA que desaparece no se "dañó": venció. Se
+            # liquida contra el spot, así que la base se va a cero y no hay
+            # castigo de salida. Tratarlo como deslistado le cobraría 50 bps
+            # que en la realidad nadie paga.
+            if "_" in p["sym"]:
+                spot_ref = p["sym"].split("_")[0]
+                ds = univ.get(spot_ref)
+                if ds is None and n < cfg["FALTAS_PARA_CIERRE"]:
+                    continue
+                if ds is not None:
+                    px = (ds["s_bid"] + ds["s_ask"]) / 2
+                    # Entrega: ambas patas se liquidan al mismo precio.
+                    cerrar(c, cfg, p, {"s_bid": px, "f_ask": px},
+                           "venció el contrato — liquidado contra el spot")
+                    c.execute("DELETE FROM faltas WHERE pos_id=?", (p["id"],))
+                    tg(env, f"📅 <b>Venció un contrato a plazo</b>\n\n"
+                            f"{p['sym']} llegó a su fecha de entrega. El premio "
+                            f"que tenía cuando entré ya quedó cobrado: eso era "
+                            f"justo lo que había que comprobar.\n{iso()}")
+                    continue
             if n >= cfg["FALTAS_PARA_CIERRE"]:
                 ult = c.execute(
                     "SELECT * FROM scan WHERE sym=? ORDER BY ts DESC LIMIT 1",
@@ -448,6 +516,17 @@ def correr():
         d = univ.get(sym)
         if d and sym not in d_ya:
             abrir(c, cfg, "D_BASE", d)
+    # E_PLAZO: una posición por contrato, y no se suelta. El premio se cobra
+    # aguantando hasta la entrega.
+    plazo_ya = {r["sym"] for r in c.execute(
+        "SELECT DISTINCT sym FROM pos WHERE brazo='E_PLAZO'")}
+    plazos = [d for d in univ.values()
+              if d.get("es_plazo") and d["sym"] not in plazo_ya]
+    plazos.sort(key=lambda d: (-d["dias_venc"] if cfg["PLAZO_LEJANO"]
+                               else d["dias_venc"]))
+    libres_p = cfg["PLAZO_MAX_POS"] - len(abiertas(c, "E_PLAZO"))
+    for d in plazos[:max(0, libres_p)]:
+        abrir(c, cfg, "E_PLAZO", d)
     c.commit()
 
     # 4. Informe: dos veces al día (07:00 y 19:00 Bogotá). Diego no hace nada;
@@ -499,6 +578,7 @@ NOMBRES = {
     "B_ROTA": "Monedas que pagan más, cambiando a la mejor",
     "C_CTRL": "Bitcoin y Ethereum, con la regla vieja",
     "D_BASE": "Bitcoin y Ethereum, sin vender nunca",
+    "E_PLAZO": "Vender a plazo fijo (premio seguro)",
 }
 
 FECHA_VEREDICTO = "8 de noviembre"
@@ -561,7 +641,7 @@ def informe(c, cfg, univ):
         return m[b]["total"] / abs(noc)
     orden = sorted((b for b in BRAZOS if entro(b)), key=lambda b: -rendim(b))
     fuera = [b for b in BRAZOS if not entro(b)]
-    L.append("<b>Probé 4 formas a la vez. Así van:</b>")
+    L.append(f"<b>Probé {len(BRAZOS)} formas a la vez. Así van:</b>")
     for i, b in enumerate(orden):
         d = m[b]
         medalla = "🥇 " if i == 0 else "  "
