@@ -4,7 +4,10 @@ Sistema propio de **ingesta continua, evaluación y decisión** sobre datos de m
 registro auditable de cada acción. Construido y operado por
 **[Diego Mauricio García R.](https://www.datovatenexuspro.com)** — Pereira, Colombia.
 
-> **Opera en cuenta demo y con `DRY_RUN` activo.** No es un producto financiero ni una
+> **Estado: archivado (noviembre de 2026).** El sistema ya no está en operación; el
+> repositorio queda como referencia de arquitectura y de método de trabajo.
+>
+> **Operó en cuenta demo y con `DRY_RUN` por defecto.** No es un producto financiero ni una
 > recomendación de inversión. Es la arquitectura la que se muestra aquí, no una estrategia.
 
 ---
